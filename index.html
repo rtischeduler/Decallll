@@ -12,72 +12,170 @@
   * { box-sizing: border-box; }
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
          background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:16px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:24px; width:100%; max-width:460px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:24px; width:100%; max-width:480px; }
   h1 { font-size:20px; margin:0 0 16px; }
-  .row { display:flex; gap:8px; }
+  .row { display:flex; gap:8px; margin-bottom:8px; }
   input { flex:1; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:15px; min-width:0; }
   button { padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-size:15px; cursor:pointer; }
   button:disabled { opacity:.5; cursor:default; }
-  #status { margin:14px 0 0; font-size:14px; color:var(--muted); min-height:20px; }
+  #status { margin:12px 0 0; font-size:14px; color:var(--muted); min-height:20px; word-break:break-word; }
   #status.err { color:var(--err); }
   #preview { margin-top:14px; display:none; text-align:center; }
   #preview img { max-width:100%; max-height:360px; border-radius:8px; border:1px solid var(--border);
-    background:repeating-conic-gradient(#8884 0 25%, transparent 0 50%) 0 0/16px 16px; image-rendering:auto; }
+    background:repeating-conic-gradient(#8884 0 25%, transparent 0 50%) 0 0/16px 16px; }
   #info { font-size:13px; color:var(--muted); margin:8px 0 12px; }
   #dl { width:100%; }
-  details { margin-top:16px; font-size:13px; color:var(--muted); }
-  details input { width:100%; margin-top:8px; font-size:13px; }
+  .hint { font-size:12px; color:var(--muted); margin:0 0 8px; }
 </style>
 </head>
 <body>
 <div class="card">
   <h1>Roblox Image Downloader</h1>
-  <div class="row">
-    <input id="assetId" type="text" inputmode="numeric" placeholder="Asset ID (e.g. 1818)" autofocus>
-    <button id="go">Fetch</button>
-  </div>
+  <div class="row"><input id="assetId" type="text" inputmode="numeric" placeholder="Asset ID (e.g. 1818)" autofocus><button id="go">Fetch</button></div>
+  <div class="row"><input id="apiKey" type="password" placeholder="Open Cloud API key (optional, for original quality)" autocomplete="off"></div>
+  <p class="hint">Key needs the <b>legacy-asset:manage</b> scope. Any user's key works for public assets. It is only sent to apis.roblox.com, encrypted end to end through the proxy.</p>
   <div id="status"></div>
   <div id="preview">
     <img id="img" alt="Asset preview">
     <div id="info"></div>
     <button id="dl">Download</button>
   </div>
-  <details>
-    <summary>Proxy settings</summary>
-    <p>Roblox blocks most browser requests (CORS). The page tries a direct request first, then public proxies. Optionally add your own proxy prefix; the target URL gets appended (URL-encoded).</p>
-    <input id="proxy" type="text" placeholder="https://your-proxy.example/?url=">
-  </details>
 </div>
 
-<script>
+<script type="module">
 const $ = id => document.getElementById(id);
-const BUILTIN_PROXIES = [
-  u => "https://corsproxy.io/?url=" + encodeURIComponent(u),
-  u => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u),
+const setStatus = (m, e) => { const s = $("status"); s.textContent = m; s.className = e ? "err" : ""; };
+const withTimeout = (p, ms, label) => { let t; return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(label + " timed out")), ms); })]).finally(() => clearTimeout(t)); };
+
+/* ---------- Proxy (Singuloxy libcurl + wisp, same approach as DeepAI) ---------- */
+const DIST = "dist/sandstone.mjs";
+const BASES = ["https://cdn.jsdelivr.net/gh/lotsacookie/Singuloxy@main/", "https://fastly.jsdelivr.net/gh/lotsacookie/Singuloxy@main/"];
+const KSTUFF_MIRRORS = [
+  "https://cdn.jsdelivr.net/gh/lotsacookie/kstuff@main/", "https://fastly.jsdelivr.net/gh/lotsacookie/kstuff@main/",
+  "https://gcore.jsdelivr.net/gh/lotsacookie/kstuff@main/", "https://raw.githubusercontent.com/lotsacookie/kstuff/main/",
 ];
-let currentBlobUrl = null, currentName = "roblox-image.png";
+const LIST_PATH = "Assets/json/wss.json";
+const BUILTIN = [
+  "cdn.northstreetumc.org", "cdn.vipersfutbol.com", "cdn.pcesc.org", "cdn.kcchallengevbc.com",
+  "cdn.slcbmooc.org", "cdn.topstargym.net", "cdn.goaplytexas.org", "cdn.clearfieldswimming.com",
+  "wss://athollcottage.com/connection/", "wss://api.personalloanonline.net/ws/",
+  "wss://kristenblackburnvolleyballcamps.com/socket/", "wss://southpadreislandkiteboarding.com/socket/",
+];
+const FALLBACK = "wss://api.personalloanonline.net/ws/";
+const toWss = e => { e = String(e || "").trim(); if (!e) return null; const u = e.includes("://") ? e : `wss://${e}/`; return u.endsWith("/") ? u : u + "/"; };
+const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [a[i], a[j]] = [a[j], a[i]]; } return a; };
 
-function setStatus(msg, isErr) { const s = $("status"); s.textContent = msg; s.className = isErr ? "err" : ""; }
-
-// Try direct, then custom proxy, then built-in proxies.
-async function smartFetch(url) {
-  const attempts = [u => u];
-  const custom = $("proxy").value.trim();
-  if (custom) attempts.push(u => custom + encodeURIComponent(u));
-  attempts.push(...BUILTIN_PROXIES);
-  let lastErr;
-  for (const build of attempts) {
-    try {
-      const r = await fetch(build(url));
-      if (r.ok) return r;
-      lastErr = new Error("HTTP " + r.status);
-    } catch (e) { lastErr = e; }
-  }
-  throw lastErr || new Error("Request failed");
+async function fetchWispList() {
+  try {
+    const json = await Promise.any(KSTUFF_MIRRORS.map(async m => {
+      const r = await withTimeout(fetch(m + LIST_PATH + "?t=" + Date.now(), { cache: "no-store" }), 5000, "list");
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }));
+    const b64 = Array.isArray(json) ? json.find(v => typeof v === "string" && v.trim()) : json;
+    const data = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(b64.trim()), c => c.charCodeAt(0))));
+    const out = [];
+    (function walk(v) {
+      if (typeof v === "string" && /^wss:\/\//i.test(v.trim())) out.push(v.trim());
+      else if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === "object") Object.values(v).forEach(walk);
+    })(data);
+    return [...new Set(out)];
+  } catch { return []; }
 }
 
-function sniff(bytes) {
-  const b = bytes;
+function probeWisp(entry, timeoutMs = 3000) {
+  return new Promise(resolve => {
+    let ws; try { ws = new WebSocket(toWss(entry)); } catch { return resolve(null); }
+    ws.binaryType = "arraybuffer";
+    let connected = false, sentAt = 0;
+    const streamId = (Math.floor(Math.random() * 0xFFFFFFFE) + 1) >>> 0;
+    const finish = ping => { clearTimeout(timer); ws.onmessage = ws.onerror = ws.onclose = null; try { ws.close(); } catch {} resolve(ping); };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    ws.onmessage = e => {
+      if (!(e.data instanceof ArrayBuffer) || e.data.byteLength < 5) return;
+      const v = new DataView(e.data), type = v.getUint8(0), stream = v.getUint32(1, true);
+      if (!connected) {
+        if (type === 5 && stream === 0) ws.send(new Uint8Array([5, 0, 0, 0, 0, 2, 1]));
+        else if (type === 3 && stream === 0) {
+          connected = true;
+          const host = new TextEncoder().encode("127.0.0.1");
+          const buf = new ArrayBuffer(8 + host.length), dv = new DataView(buf);
+          dv.setUint8(0, 1); dv.setUint32(1, streamId, true); dv.setUint8(5, 1); dv.setUint16(6, 69, true);
+          new Uint8Array(buf).set(host, 8);
+          sentAt = performance.now(); ws.send(buf);
+        }
+        return;
+      }
+      if (stream === streamId) finish(Math.round(performance.now() - sentAt));
+    };
+    ws.onerror = ws.onclose = () => finish(null);
+  });
+}
+
+async function firstAlive(entries, waveSize = 6) {
+  for (let i = 0; i < entries.length; i += waveSize) {
+    const wave = entries.slice(i, i + waveSize);
+    setStatus(`Testing proxy servers (${Math.min(i + waveSize, entries.length)}/${entries.length})…`);
+    const pings = await Promise.all(wave.map(e => probeWisp(e)));
+    const alive = wave.map((e, j) => ({ e, p: pings[j] })).filter(x => x.p !== null).sort((a, b) => a.p - b.p);
+    if (alive.length) return alive[0].e;
+  }
+  return null;
+}
+
+const triedWisps = new Set();
+let proxy = null;
+
+async function loadSandstone() {
+  try { return await Promise.any(BASES.map(b => withTimeout(import(b + DIST), 12000, "proxy script"))); }
+  catch {}
+  const r = await withTimeout(fetch("https://raw.githubusercontent.com/lotsacookie/Singuloxy/main/" + DIST), 12000, "GitHub raw");
+  const code = await r.text();
+  return import(URL.createObjectURL(new Blob([code], { type: "text/javascript" })));
+}
+
+async function connectWisp(p) {
+  setStatus("Finding a proxy server…");
+  const remote = await fetchWispList();
+  const pool = [...new Set([...BUILTIN, ...shuffle(remote).slice(0, 16)])].filter(e => !triedWisps.has(toWss(e)));
+  let hit = await firstAlive(pool);
+  if (!hit) { triedWisps.clear(); hit = FALLBACK; }
+  const url = toWss(hit);
+  p.network.set_websocket(url);
+  try { p.network.set_wisp_pool([url]); } catch {}
+  p.wisp = url;
+}
+
+async function getProxy() {
+  if (proxy) return proxy;
+  setStatus("Loading proxy…");
+  const sandstone = await loadSandstone();
+  for (let i = 0; i < 150 && !sandstone.libcurl.ready; i++) await new Promise(r => setTimeout(r, 100));
+  if (!sandstone.libcurl.ready) throw new Error("libcurl did not load");
+  const p = { libcurl: sandstone.libcurl, network: sandstone.network, wisp: "" };
+  await connectWisp(p);
+  proxy = p;
+  return p;
+}
+
+// Fetch through the proxy; on network failure switch wisp server and retry once.
+async function pfetch(url, headers = {}) {
+  const attempt = async () => {
+    const p = await getProxy();
+    return withTimeout(p.libcurl.fetch(url, { method: "GET", headers, redirect: "follow" }), 45000, "Request");
+  };
+  try { return await attempt(); }
+  catch (e) {
+    if (!proxy) throw e;
+    triedWisps.add(proxy.wisp);
+    await connectWisp(proxy);
+    return await attempt();
+  }
+}
+
+/* ---------- Roblox logic ---------- */
+function sniff(b) {
   if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) return { mime: "image/png", ext: "png" };
   if (b[0] === 0xFF && b[1] === 0xD8) return { mime: "image/jpeg", ext: "jpg" };
   if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return { mime: "image/gif", ext: "gif" };
@@ -85,68 +183,95 @@ function sniff(bytes) {
   if (b[0] === 0x42 && b[1] === 0x4D) return { mime: "image/bmp", ext: "bmp" };
   return null;
 }
+const bytesOf = async r => new Uint8Array(await r.arrayBuffer());
 
-// Resolve an asset ID to image bytes. Decals are XML wrappers pointing to the real image ID.
-async function getImage(id, depth = 0) {
-  if (depth > 3) throw new Error("Too many redirects between asset IDs");
-  const meta = await (await smartFetch(`https://assetdelivery.roblox.com/v2/assetId/${id}`)).json();
-  if (meta.errors && meta.errors.length) throw new Error(meta.errors[0].message || "Asset not available");
-  const loc = meta.locations && meta.locations[0] && meta.locations[0].location;
-  if (!loc) throw new Error("No download location returned (asset may be private)");
+// Returns the CDN URL of the original asset file.
+async function getLocation(id, key) {
+  const attempts = [];
+  if (key) attempts.push(["Open Cloud (API key)", async () => {
+    const r = await pfetch(`https://apis.roblox.com/asset-delivery-api/v1/assetId/${id}`, { "x-api-key": key });
+    if (r.status === 401 || r.status === 403) throw new Error("API key rejected (" + r.status + "). Needs legacy-asset:manage.");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const j = await r.json();
+    if (j.errors && j.errors.length) throw new Error(j.errors[0].message);
+    return j.location || (j.locations && j.locations[0] && j.locations[0].location);
+  }]);
+  attempts.push(["assetdelivery v2", async () => {
+    const r = await pfetch(`https://assetdelivery.roblox.com/v2/assetId/${id}`);
+    const j = await r.json();
+    if (j.errors && j.errors.length) throw new Error(j.errors[0].message);
+    return j.locations && j.locations[0] && j.locations[0].location;
+  }]);
+  const errs = [];
+  for (const [name, fn] of attempts) {
+    try { const loc = await fn(); if (loc) return loc; errs.push(name + ": no location"); }
+    catch (e) { errs.push(name + ": " + (e.message || e)); }
+  }
+  throw new Error(errs.join(" | "));
+}
 
-  const buf = new Uint8Array(await (await smartFetch(loc)).arrayBuffer());
+async function getOriginal(id, key, depth = 0) {
+  if (depth > 3) throw new Error("Too many decal → image hops");
+  setStatus(`Resolving asset ${id}…`);
+  const loc = await getLocation(id, key);
+  setStatus("Downloading original file…");
+  const buf = await bytesOf(await pfetch(loc));
   const type = sniff(buf);
-  if (type) return { buf, type, id };
-
-  // Not an image: probably a Decal/Texture XML wrapper
+  if (type) return { buf, type, id, kind: "original" };
   const text = new TextDecoder().decode(buf.slice(0, 4000));
   const m = text.match(/(?:asset\/?\?id=|rbxassetid:\/\/)(\d+)/i);
-  if (m) return getImage(m[1], depth + 1);
+  if (m) return getOriginal(m[1], key, depth + 1);
   throw new Error("Asset is not an image or decal");
 }
 
-// Fallback: rendered thumbnail (not the original file, but works for more assets)
+// Last resort: largest rendered thumbnail Roblox offers.
 async function getThumbnail(id) {
-  const meta = await (await smartFetch(`https://thumbnails.roblox.com/v1/assets?assetIds=${id}&size=420x420&format=Png`)).json();
-  const d = meta.data && meta.data[0];
-  if (!d || d.state !== "Completed" || !d.imageUrl) throw new Error("No thumbnail available");
-  const buf = new Uint8Array(await (await smartFetch(d.imageUrl)).arrayBuffer());
-  const type = sniff(buf);
-  if (!type) throw new Error("Thumbnail was not an image");
-  return { buf, type, id };
+  for (const size of ["700x700", "420x420"]) {
+    try {
+      const j = await (await pfetch(`https://thumbnails.roblox.com/v1/assets?assetIds=${id}&size=${size}&format=Png&isCircular=false`)).json();
+      const d = j.data && j.data[0];
+      if (d && d.state === "Completed" && d.imageUrl) {
+        const buf = await bytesOf(await pfetch(d.imageUrl));
+        const type = sniff(buf);
+        if (type) return { buf, type, id, kind: "thumbnail " + size };
+      }
+    } catch {}
+  }
+  throw new Error("No thumbnail available");
 }
 
+let blobUrl = null, fileName = "roblox-image.png";
 async function run() {
-  const id = $("assetId").value.trim().replace(/\D/g, "");
-  if (!id) { setStatus("Enter a numeric asset ID.", true); return; }
-  $("go").disabled = true;
-  $("preview").style.display = "none";
-  setStatus("Fetching…");
-  let result, usedThumb = false;
+  const id = $("assetId").value.replace(/\D/g, "");
+  const key = $("apiKey").value.trim();
+  if (!id) return setStatus("Enter a numeric asset ID.", true);
+  $("go").disabled = true; $("preview").style.display = "none";
   try {
-    try { result = await getImage(id); }
-    catch (e1) { setStatus("Original unavailable, trying thumbnail…"); result = await getThumbnail(id); usedThumb = true; }
-    if (currentBlobUrl) URL.revokeObjectURL(currentBlobUrl);
-    const blob = new Blob([result.buf], { type: result.type.mime });
-    currentBlobUrl = URL.createObjectURL(blob);
-    currentName = `roblox-${result.id}.${result.type.ext}`;
-    $("img").src = currentBlobUrl;
-    $("info").textContent = `${currentName} · ${(blob.size / 1024).toFixed(1)} KB` +
-      (result.id !== id ? ` · decal ${id} → image ${result.id}` : "") +
-      (usedThumb ? " · thumbnail (original not accessible)" : "");
+    let res, note = "";
+    try { res = await getOriginal(id, key); }
+    catch (e) {
+      note = " · original failed: " + (e.message || e);
+      setStatus("Original unavailable, trying thumbnail…");
+      res = await getThumbnail(id);
+    }
+    if (blobUrl) URL.revokeObjectURL(blobUrl);
+    const blob = new Blob([res.buf], { type: res.type.mime });
+    blobUrl = URL.createObjectURL(blob);
+    fileName = `roblox-${res.id}.${res.type.ext}`;
+    const img = $("img"); img.src = blobUrl;
+    await img.decode().catch(() => {});
+    $("info").textContent = `${fileName} · ${img.naturalWidth}×${img.naturalHeight} · ${(blob.size / 1024).toFixed(1)} KB · ${res.kind}` +
+      (res.id !== id ? ` · decal ${id} → image ${res.id}` : "") + note;
     $("preview").style.display = "block";
-    setStatus("Done.");
-  } catch (e) {
-    setStatus("Failed: " + e.message + ". If every attempt fails, the asset may be private or the proxies may be blocked.", true);
-  } finally { $("go").disabled = false; }
+    setStatus(res.kind === "original" ? "Done (original quality)." : "Done, but only a thumbnail was available. Add an API key for the original.");
+  } catch (e) { setStatus("Failed: " + (e.message || e), true); }
+  finally { $("go").disabled = false; }
 }
-
 $("go").addEventListener("click", run);
 $("assetId").addEventListener("keydown", e => { if (e.key === "Enter") run(); });
 $("dl").addEventListener("click", () => {
-  if (!currentBlobUrl) return;
-  const a = document.createElement("a");
-  a.href = currentBlobUrl; a.download = currentName;
+  if (!blobUrl) return;
+  const a = document.createElement("a"); a.href = blobUrl; a.download = fileName;
   document.body.appendChild(a); a.click(); a.remove();
 });
 </script>
