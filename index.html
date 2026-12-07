@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Roblox Image Downloader</title>
+<title>Roblox Image Downloader v2</title>
 <style>
   :root { --bg:#f4f5f7; --card:#fff; --text:#1c1e21; --muted:#6b7280; --accent:#2563eb; --err:#dc2626; --border:#d9dce1; }
   @media (prefers-color-scheme: dark) {
@@ -25,6 +25,10 @@
     background:repeating-conic-gradient(#8884 0 25%, transparent 0 50%) 0 0/16px 16px; }
   #info { font-size:13px; color:var(--muted); margin:8px 0 12px; }
   #dl { width:100%; }
+  .urllabel { font-size:13px; font-weight:600; text-align:left; margin-bottom:6px; }
+  #cdn { width:100%; padding:10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font:12px/1.4 ui-monospace,monospace; word-break:break-all; resize:vertical; }
+  .urlrow { display:flex; gap:8px; margin:8px 0 12px; }
+  #copy, #open { flex:1; padding:10px; border-radius:8px; background:var(--muted); color:#fff; font-size:15px; text-align:center; text-decoration:none; border:0; cursor:pointer; }
   .hint { font-size:12px; color:var(--muted); margin:0 0 8px; }
 </style>
 </head>
@@ -38,6 +42,9 @@
   <div id="preview">
     <img id="img" alt="Asset preview">
     <div id="info"></div>
+    <div class="urllabel">CDN URL (paste into your download manager):</div>
+    <textarea id="cdn" readonly rows="4"></textarea>
+    <div class="urlrow"><button id="copy">Copy URL</button><a id="open" target="_blank" rel="noopener">Open link</a></div>
     <button id="dl">Download</button>
   </div>
 </div>
@@ -217,7 +224,7 @@ async function getOriginal(id, key, depth = 0) {
   setStatus("Downloading original file…");
   const buf = await bytesOf(await pfetch(loc));
   const type = sniff(buf);
-  if (type) return { buf, type, id, kind: "original" };
+  if (type) return { buf, type, id, kind: "original", url: loc };
   const text = new TextDecoder().decode(buf.slice(0, 4000));
   const m = text.match(/(?:asset\/?\?id=|rbxassetid:\/\/)(\d+)/i);
   if (m) return getOriginal(m[1], key, depth + 1);
@@ -233,7 +240,7 @@ async function getThumbnail(id) {
       if (d && d.state === "Completed" && d.imageUrl) {
         const buf = await bytesOf(await pfetch(d.imageUrl));
         const type = sniff(buf);
-        if (type) return { buf, type, id, kind: "thumbnail " + size };
+        if (type) return { buf, type, id, kind: "thumbnail " + size, url: d.imageUrl };
       }
     } catch {}
   }
@@ -262,6 +269,7 @@ async function run() {
     await img.decode().catch(() => {});
     $("info").textContent = `${fileName} · ${img.naturalWidth}×${img.naturalHeight} · ${(blob.size / 1024).toFixed(1)} KB · ${res.kind}` +
       (res.id !== id ? ` · decal ${id} → image ${res.id}` : "") + note;
+    $("cdn").value = res.url || "(no URL returned)"; $("open").href = res.url || "#";
     $("preview").style.display = "block";
     setStatus(res.kind === "original" ? "Done (original quality)." : "Done, but only a thumbnail was available. Add an API key for the original.");
   } catch (e) { setStatus("Failed: " + (e.message || e), true); }
@@ -269,6 +277,13 @@ async function run() {
 }
 $("go").addEventListener("click", run);
 $("assetId").addEventListener("keydown", e => { if (e.key === "Enter") run(); });
+$("copy").addEventListener("click", async () => {
+  const f = $("cdn"); if (!f.value) return;
+  try { await navigator.clipboard.writeText(f.value); }
+  catch { f.select(); document.execCommand("copy"); }
+  $("copy").textContent = "Copied!"; setTimeout(() => { $("copy").textContent = "Copy URL"; }, 1500);
+});
+$("cdn").addEventListener("focus", e => e.target.select());
 $("dl").addEventListener("click", () => {
   if (!blobUrl) return;
   const a = document.createElement("a"); a.href = blobUrl; a.download = fileName;
