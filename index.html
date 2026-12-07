@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roblox Image Downloader</title>
+<style>
+  :root { --bg:#f4f5f7; --card:#fff; --text:#1c1e21; --muted:#6b7280; --accent:#2563eb; --err:#dc2626; --border:#d9dce1; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14161a; --card:#1e2127; --text:#e8eaed; --muted:#9aa0a6; --accent:#4f8cff; --err:#f87171; --border:#343841; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:24px; width:100%; max-width:460px; }
+  h1 { font-size:20px; margin:0 0 16px; }
+  .row { display:flex; gap:8px; }
+  input { flex:1; padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:15px; min-width:0; }
+  button { padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; font-size:15px; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  #status { margin:14px 0 0; font-size:14px; color:var(--muted); min-height:20px; }
+  #status.err { color:var(--err); }
+  #preview { margin-top:14px; display:none; text-align:center; }
+  #preview img { max-width:100%; max-height:360px; border-radius:8px; border:1px solid var(--border);
+    background:repeating-conic-gradient(#8884 0 25%, transparent 0 50%) 0 0/16px 16px; image-rendering:auto; }
+  #info { font-size:13px; color:var(--muted); margin:8px 0 12px; }
+  #dl { width:100%; }
+  details { margin-top:16px; font-size:13px; color:var(--muted); }
+  details input { width:100%; margin-top:8px; font-size:13px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Roblox Image Downloader</h1>
+  <div class="row">
+    <input id="assetId" type="text" inputmode="numeric" placeholder="Asset ID (e.g. 1818)" autofocus>
+    <button id="go">Fetch</button>
+  </div>
+  <div id="status"></div>
+  <div id="preview">
+    <img id="img" alt="Asset preview">
+    <div id="info"></div>
+    <button id="dl">Download</button>
+  </div>
+  <details>
+    <summary>Proxy settings</summary>
+    <p>Roblox blocks most browser requests (CORS). The page tries a direct request first, then public proxies. Optionally add your own proxy prefix; the target URL gets appended (URL-encoded).</p>
+    <input id="proxy" type="text" placeholder="https://your-proxy.example/?url=">
+  </details>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const BUILTIN_PROXIES = [
+  u => "https://corsproxy.io/?url=" + encodeURIComponent(u),
+  u => "https://api.allorigins.win/raw?url=" + encodeURIComponent(u),
+];
+let currentBlobUrl = null, currentName = "roblox-image.png";
+
+function setStatus(msg, isErr) { const s = $("status"); s.textContent = msg; s.className = isErr ? "err" : ""; }
+
+// Try direct, then custom proxy, then built-in proxies.
+async function smartFetch(url) {
+  const attempts = [u => u];
+  const custom = $("proxy").value.trim();
+  if (custom) attempts.push(u => custom + encodeURIComponent(u));
+  attempts.push(...BUILTIN_PROXIES);
+  let lastErr;
+  for (const build of attempts) {
+    try {
+      const r = await fetch(build(url));
+      if (r.ok) return r;
+      lastErr = new Error("HTTP " + r.status);
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error("Request failed");
+}
+
+function sniff(bytes) {
+  const b = bytes;
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) return { mime: "image/png", ext: "png" };
+  if (b[0] === 0xFF && b[1] === 0xD8) return { mime: "image/jpeg", ext: "jpg" };
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return { mime: "image/gif", ext: "gif" };
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45) return { mime: "image/webp", ext: "webp" };
+  if (b[0] === 0x42 && b[1] === 0x4D) return { mime: "image/bmp", ext: "bmp" };
+  return null;
+}
+
+// Resolve an asset ID to image bytes. Decals are XML wrappers pointing to the real image ID.
+async function getImage(id, depth = 0) {
+  if (depth > 3) throw new Error("Too many redirects between asset IDs");
+  const meta = await (await smartFetch(`https://assetdelivery.roblox.com/v2/assetId/${id}`)).json();
+  if (meta.errors && meta.errors.length) throw new Error(meta.errors[0].message || "Asset not available");
+  const loc = meta.locations && meta.locations[0] && meta.locations[0].location;
+  if (!loc) throw new Error("No download location returned (asset may be private)");
+
+  const buf = new Uint8Array(await (await smartFetch(loc)).arrayBuffer());
+  const type = sniff(buf);
+  if (type) return { buf, type, id };
+
+  // Not an image: probably a Decal/Texture XML wrapper
+  const text = new TextDecoder().decode(buf.slice(0, 4000));
+  const m = text.match(/(?:asset\/?\?id=|rbxassetid:\/\/)(\d+)/i);
+  if (m) return getImage(m[1], depth + 1);
+  throw new Error("Asset is not an image or decal");
+}
+
+// Fallback: rendered thumbnail (not the original file, but works for more assets)
+async function getThumbnail(id) {
+  const meta = await (await smartFetch(`https://thumbnails.roblox.com/v1/assets?assetIds=${id}&size=420x420&format=Png`)).json();
+  const d = meta.data && meta.data[0];
+  if (!d || d.state !== "Completed" || !d.imageUrl) throw new Error("No thumbnail available");
+  const buf = new Uint8Array(await (await smartFetch(d.imageUrl)).arrayBuffer());
+  const type = sniff(buf);
+  if (!type) throw new Error("Thumbnail was not an image");
+  return { buf, type, id };
+}
+
+async function run() {
+  const id = $("assetId").value.trim().replace(/\D/g, "");
+  if (!id) { setStatus("Enter a numeric asset ID.", true); return; }
+  $("go").disabled = true;
+  $("preview").style.display = "none";
+  setStatus("Fetching…");
+  let result, usedThumb = false;
+  try {
+    try { result = await getImage(id); }
+    catch (e1) { setStatus("Original unavailable, trying thumbnail…"); result = await getThumbnail(id); usedThumb = true; }
+    if (currentBlobUrl) URL.revokeObjectURL(currentBlobUrl);
+    const blob = new Blob([result.buf], { type: result.type.mime });
+    currentBlobUrl = URL.createObjectURL(blob);
+    currentName = `roblox-${result.id}.${result.type.ext}`;
+    $("img").src = currentBlobUrl;
+    $("info").textContent = `${currentName} · ${(blob.size / 1024).toFixed(1)} KB` +
+      (result.id !== id ? ` · decal ${id} → image ${result.id}` : "") +
+      (usedThumb ? " · thumbnail (original not accessible)" : "");
+    $("preview").style.display = "block";
+    setStatus("Done.");
+  } catch (e) {
+    setStatus("Failed: " + e.message + ". If every attempt fails, the asset may be private or the proxies may be blocked.", true);
+  } finally { $("go").disabled = false; }
+}
+
+$("go").addEventListener("click", run);
+$("assetId").addEventListener("keydown", e => { if (e.key === "Enter") run(); });
+$("dl").addEventListener("click", () => {
+  if (!currentBlobUrl) return;
+  const a = document.createElement("a");
+  a.href = currentBlobUrl; a.download = currentName;
+  document.body.appendChild(a); a.click(); a.remove();
+});
+</script>
+</body>
+</html>
